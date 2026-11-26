@@ -45,8 +45,9 @@
   h2 { font-size: 16px; border-left: 4px solid #7cb342; padding-left: 8px; margin-top: 28px; }
   .note { background: #fff8e1; border: 1px solid #f0e0a0; padding: 10px 14px; font-size: 13px; margin-bottom: 16px; }
 
-  /* 直近1週間実績の行を黄色でハイライト */
+  /* 今週実績の行を黄色、先週実績の行を薄い黄色でハイライト */
   tr.recentWeekRow td { background: #ffe082; }
+  tr.lastWeekRow td { background: #fff3cd; }
 
   /* 生産量／人工／生産性：3ブロックを縦に並べる（案2レイアウト） */
   .metricBlockTitle {
@@ -170,6 +171,11 @@ const CONFIG = {
 
   // パスワードのSHA-256ハッシュ（平文パスワードは書かない）。仮パスワード: test1234
   CORRECT_HASH: '937e8d5fbb48bd4949536cd65b8d35c426b80d2f830c5c308e2cdec422ae2244',
+
+  // 【要確認・新機能】運搬台数：Platio側に項目が追加された際、CSVに入ってくる列名。
+  // 列名が確定したらここだけ直せば反映される（現時点では仮の列名）。
+  // 現場名・日付が入った行ごとに、台数（数値）が1つ入っている想定。
+  VEHICLE_COUNT_COLUMN: '運搬台数',
 };
 
 // ============================================================
@@ -219,7 +225,8 @@ async function loadDashboard() {
     const parsed = Papa.parse(text, { header: true, skipEmptyLines: true });
     const rows = parsed.data;
     const entries = buildEntries(rows);
-    SUMMARY = aggregate(entries);
+    const vehicleRecords = buildVehicleRecords(rows);
+    SUMMARY = aggregate(entries, vehicleRecords);
 
     buildTabs();
     showTab('全体');
@@ -259,6 +266,26 @@ function buildEntries(rows) {
   return entries;
 }
 
+// 【新機能】運搬台数：区分（伐倒/集材/造材/運搬）に紐づかない、行（日・現場）単位の件数として読み取る。
+// Platio側の列名が確定していないため、列が存在しない/空のCSVでも落ちないようにしてある。
+function buildVehicleRecords(rows) {
+  const records = [];
+  rows.forEach(row => {
+    const date = row['日付'];
+    if (!date) return;
+    const raw = row[CONFIG.VEHICLE_COUNT_COLUMN];
+    if (raw === undefined || raw === null || raw === '') return;
+    const count = parseFloat(raw);
+    if (isNaN(count)) return;
+    records.push({
+      date: date,
+      site: row['現場名'] || row['現場名（記入）'] || '(不明)',
+      count: count,
+    });
+  });
+  return records;
+}
+
 function makeEntry(date, site, categoryRaw, volumeStr, hoursMsStr) {
   const category = CONFIG.CATEGORY_MAP[categoryRaw] || 'その他作業';
   return {
@@ -274,22 +301,93 @@ function makeEntry(date, site, categoryRaw, volumeStr, hoursMsStr) {
 function emptySiteSummary() {
   return {
     latestDate: null,
-    weekStartDate: null,
-    weekEndDate: null,
-    recentWeekByCategory: {}, // 【週次更新前提】直近1週間分の実績（旧：前日実績）
-    cumulativeByCategory: {},
+    // 【月曜リセット方式】「今週」「先週」は実データの最終日ではなく、閲覧時点の実際の日付を基準に
+    // 月曜始まりで計算する（毎週月曜0時に自動的に切り替わる）
+    thisWeekStart: null, thisWeekEnd: null,
+    lastWeekStart: null, lastWeekEnd: null,
+    thisWeekByCategory: {}, thisWeekHoursByCategory: {},
+    lastWeekByCategory: {}, lastWeekHoursByCategory: {},
+    cumulativeByCategory: {}, // 累計（全期間）実績。参考表・年間累計タブ用に維持
     monthlyByCategory: {},
     hoursByCategory: {},
-    recentWeekHoursByCategory: {}, // 直近1週間の労働時間（人工・生産性の週次表示用）
     monthlyHoursByCategory: {},    // 月次の労働時間（人工・生産性の月次表示用）
+
+    // 【新機能】運搬台数：区分別ではなく単一の件数として管理する
+    thisWeekVehicleCount: 0,
+    lastWeekVehicleCount: 0,
+    cumulativeVehicleCount: 0,
+    monthlyVehicleCount: {}, // { 'YYYY-MM': 台数 }
   };
+}
+
+// 週の起算日（今週・先週の範囲）をあらかじめセットした空サマリーを作る
+function newSiteSummaryWithWindow(thisWeekStart, thisWeekEnd, lastWeekStart, lastWeekEnd) {
+  const s = emptySiteSummary();
+  s.thisWeekStart = thisWeekStart;
+  s.thisWeekEnd = thisWeekEnd;
+  s.lastWeekStart = lastWeekStart;
+  s.lastWeekEnd = lastWeekEnd;
+  return s;
+}
+
+function pad2(n) { return String(n).padStart(2, '0'); }
+
+// Dateオブジェクトから、ローカル時刻基準の 'YYYY-MM-DD' 文字列を作る
+// （toISOString()はUTC変換されるため、日本時間の日付とズレることがあり使わない）
+function formatLocalDate(d) {
+  return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+}
+
+function parseDateStr(dateStr) {
+  return new Date(dateStr + 'T00:00:00');
+}
+
+// 'YYYY-MM-DD' の文字列にdays日足した（負数なら引いた）日付文字列を返す
+function addDays(dateStr, days) {
+  const d = parseDateStr(dateStr);
+  d.setDate(d.getDate() + days);
+  return formatLocalDate(d);
 }
 
 // 'YYYY-MM-DD' の文字列からdays日前の日付文字列を返す
 function subtractDays(dateStr, days) {
-  const d = new Date(dateStr + 'T00:00:00');
-  d.setDate(d.getDate() - days);
-  return d.toISOString().slice(0, 10);
+  return addDays(dateStr, -days);
+}
+
+// 閲覧時点の「今日」の日付文字列（ローカル時刻基準）
+function todayStr() {
+  return formatLocalDate(new Date());
+}
+
+// 指定日が属する週の月曜日の日付文字列を返す（月曜始まり週の起点）
+function mondayOnOrBefore(dateStr) {
+  const d = parseDateStr(dateStr);
+  const day = d.getDay(); // 0=日,1=月,...,6=土
+  const diffFromMonday = (day + 6) % 7;
+  d.setDate(d.getDate() - diffFromMonday);
+  return formatLocalDate(d);
+}
+
+// 区分別の月次実績（monthlyByCategory形式）を、指定した月一覧の範囲で合算する
+// （月間累計・年間累計〈第1期〉の算出に使う）
+function sumCategoriesOverMonths(monthlyByCategory, monthKeys) {
+  const result = {};
+  CONFIG.PROGRESS_CATEGORIES.forEach(c => { result[c] = 0; });
+  monthKeys.forEach(ym => {
+    const m = monthlyByCategory[ym];
+    if (!m) return;
+    CONFIG.PROGRESS_CATEGORIES.forEach(c => {
+      result[c] += (m[c] || 0);
+    });
+  });
+  return result;
+}
+
+// 区分を持たない単一の月次実績（{'YYYY-MM': 数値}形式。運搬台数など）を、指定した月一覧の範囲で合算する
+function sumOverMonths(monthlyMap, monthKeys) {
+  let total = 0;
+  monthKeys.forEach(ym => { total += (monthlyMap[ym] || 0); });
+  return total;
 }
 
 // startYm〜endYm（'YYYY-MM'形式）の範囲の年月を、1か月ごとの配列にして返す
@@ -306,33 +404,42 @@ function generateMonthRange(startYm, endYm) {
   return result;
 }
 
-function aggregate(entries) {
+function aggregate(entries, vehicleRecords) {
+  vehicleRecords = vehicleRecords || [];
+
+  // 【月曜リセット方式】「今週」「先週」は、データの最終日ではなく閲覧時点の実際の日付を基準に
+  // 月曜始まりで計算する。毎週月曜0時になると自動的に「今週」の範囲が繰り上がる。
+  // データが1件もない場合でも表示用にウィンドウ自体は常に計算しておく。
+  const today = todayStr();
+  const thisWeekStart = mondayOnOrBefore(today);
+  const thisWeekEnd = addDays(thisWeekStart, 6);
+  const lastWeekStart = subtractDays(thisWeekStart, 7);
+  const lastWeekEnd = subtractDays(thisWeekStart, 1);
+
   const bySite = {};
-  CONFIG.SITES.forEach(s => { bySite[s] = emptySiteSummary(); });
-  const overall = emptySiteSummary();
+  CONFIG.SITES.forEach(s => { bySite[s] = newSiteSummaryWithWindow(thisWeekStart, thisWeekEnd, lastWeekStart, lastWeekEnd); });
+  const overall = newSiteSummaryWithWindow(thisWeekStart, thisWeekEnd, lastWeekStart, lastWeekEnd);
 
-  if (entries.length === 0) return { overall, bySite };
-
-  // 【週次更新前提】「前日実績」ではなく、データ最終日を含む直近7日間を1つの更新分として扱う
-  const latestDate = entries.reduce((max, e) => (e.date > max ? e.date : max), entries[0].date);
-  const weekStartDate = subtractDays(latestDate, 6);
+  const allDates = entries.map(e => e.date).concat(vehicleRecords.map(v => v.date));
+  const latestDate = allDates.length > 0 ? allDates.reduce((max, d) => (d > max ? d : max), allDates[0]) : null;
   overall.latestDate = latestDate;
-  overall.weekStartDate = weekStartDate;
-  overall.weekEndDate = latestDate;
+
+  if (entries.length === 0 && vehicleRecords.length === 0) return { overall, bySite };
 
   entries.forEach(e => {
-    if (!bySite[e.site]) bySite[e.site] = emptySiteSummary();
+    if (!bySite[e.site]) bySite[e.site] = newSiteSummaryWithWindow(thisWeekStart, thisWeekEnd, lastWeekStart, lastWeekEnd);
     [bySite[e.site], overall].forEach(target => {
       target.latestDate = latestDate;
-      target.weekStartDate = weekStartDate;
-      target.weekEndDate = latestDate;
 
       target.cumulativeByCategory[e.category] = (target.cumulativeByCategory[e.category] || 0) + e.volume;
       target.hoursByCategory[e.category] = (target.hoursByCategory[e.category] || 0) + e.hours;
 
-      if (e.date >= weekStartDate && e.date <= latestDate) {
-        target.recentWeekByCategory[e.category] = (target.recentWeekByCategory[e.category] || 0) + e.volume;
-        target.recentWeekHoursByCategory[e.category] = (target.recentWeekHoursByCategory[e.category] || 0) + e.hours;
+      if (e.date >= thisWeekStart && e.date <= thisWeekEnd) {
+        target.thisWeekByCategory[e.category] = (target.thisWeekByCategory[e.category] || 0) + e.volume;
+        target.thisWeekHoursByCategory[e.category] = (target.thisWeekHoursByCategory[e.category] || 0) + e.hours;
+      } else if (e.date >= lastWeekStart && e.date <= lastWeekEnd) {
+        target.lastWeekByCategory[e.category] = (target.lastWeekByCategory[e.category] || 0) + e.volume;
+        target.lastWeekHoursByCategory[e.category] = (target.lastWeekHoursByCategory[e.category] || 0) + e.hours;
       }
 
       const ym = e.date.slice(0, 7);
@@ -340,6 +447,25 @@ function aggregate(entries) {
       target.monthlyByCategory[ym][e.category] = (target.monthlyByCategory[ym][e.category] || 0) + e.volume;
       if (!target.monthlyHoursByCategory[ym]) target.monthlyHoursByCategory[ym] = {};
       target.monthlyHoursByCategory[ym][e.category] = (target.monthlyHoursByCategory[ym][e.category] || 0) + e.hours;
+    });
+  });
+
+  // 【新機能】運搬台数：区分を持たないため、別ループで集計する
+  vehicleRecords.forEach(v => {
+    if (!bySite[v.site]) bySite[v.site] = newSiteSummaryWithWindow(thisWeekStart, thisWeekEnd, lastWeekStart, lastWeekEnd);
+    [bySite[v.site], overall].forEach(target => {
+      target.latestDate = latestDate;
+
+      target.cumulativeVehicleCount += v.count;
+
+      if (v.date >= thisWeekStart && v.date <= thisWeekEnd) {
+        target.thisWeekVehicleCount += v.count;
+      } else if (v.date >= lastWeekStart && v.date <= lastWeekEnd) {
+        target.lastWeekVehicleCount += v.count;
+      }
+
+      const ym = v.date.slice(0, 7);
+      target.monthlyVehicleCount[ym] = (target.monthlyVehicleCount[ym] || 0) + v.count;
     });
   });
 
@@ -455,17 +581,34 @@ function computeMonthlyTotals(name, monthKeys, monthlyActualByYm, targetFn) {
 function renderMetricBlock(name, s, opts) {
   let html = '<div class="metricBlockTitle">' + opts.title + '</div>';
 
-  const weekLabel = s.weekStartDate && s.weekEndDate ? (s.weekStartDate + '〜' + s.weekEndDate) : '-';
-  html += '<h2>直近1週間の実績（' + weekLabel + '）／累計実績</h2>';
+  const thisWeekLabel = opts.thisWeekStart && opts.thisWeekEnd ? (opts.thisWeekStart + '〜' + opts.thisWeekEnd) : '-';
+  const lastWeekLabel = opts.lastWeekStart && opts.lastWeekEnd ? (opts.lastWeekStart + '〜' + opts.lastWeekEnd) : '-';
+  const monthLabel = opts.currentYm || '-';
+  const yearLabel = CONFIG.FISCAL_YEAR_START + '〜' + CONFIG.FISCAL_YEAR_END;
+
+  html += '<h2>週次・累計実績</h2>';
   html += '<div class="table-scroll"><table><tr><th>区分</th>' + CONFIG.PROGRESS_CATEGORIES.map(c => '<th>' + c + '</th>').join('') + '</tr>';
-  html += '<tr class="recentWeekRow"><td>直近1週間実績</td>' + CONFIG.PROGRESS_CATEGORIES.map(c => {
-    const v = opts.weeklyFn(c);
+
+  html += '<tr class="recentWeekRow"><td>今週実績（' + thisWeekLabel + '）</td>' + CONFIG.PROGRESS_CATEGORIES.map(c => {
+    const v = opts.thisWeekFn(c);
     return '<td class="num">' + (v === null ? '-' : v) + '</td>';
   }).join('') + '</tr>';
-  html += '<tr><td>累計実績</td>' + CONFIG.PROGRESS_CATEGORIES.map(c => {
-    const v = opts.cumulativeFn(c);
+
+  html += '<tr class="lastWeekRow"><td>先週実績（' + lastWeekLabel + '）</td>' + CONFIG.PROGRESS_CATEGORIES.map(c => {
+    const v = opts.lastWeekFn(c);
     return '<td class="num">' + (v === null ? '-' : v) + '</td>';
   }).join('') + '</tr>';
+
+  html += '<tr><td>月間累計実績（' + monthLabel + '）</td>' + CONFIG.PROGRESS_CATEGORIES.map(c => {
+    const v = opts.monthCumulativeFn(c);
+    return '<td class="num">' + (v === null ? '-' : v) + '</td>';
+  }).join('') + '</tr>';
+
+  html += '<tr><td>年間累計実績（' + yearLabel + '）</td>' + CONFIG.PROGRESS_CATEGORIES.map(c => {
+    const v = opts.yearCumulativeFn(c);
+    return '<td class="num">' + (v === null ? '-' : v) + '</td>';
+  }).join('') + '</tr>';
+
   html += '</table></div>';
 
   // --- 月次 計画／実績（横長表：7/14議事録モックアップ準拠） ---
@@ -510,6 +653,27 @@ function renderMetricBlock(name, s, opts) {
   return html;
 }
 
+// 【新機能】運搬台数：区分別の内訳を持たない単一の数値指標用の、シンプルな表（今週/先週/月間/年間の4行のみ）。
+// 生産量・人工・生産性と違い、計画値もないため月次計画／実績表や進捗率バーは出さない。
+function renderSingleValueBlock(title, s, opts) {
+  let html = '<div class="metricBlockTitle">' + title + '</div>';
+
+  const thisWeekLabel = s.thisWeekStart && s.thisWeekEnd ? (s.thisWeekStart + '〜' + s.thisWeekEnd) : '-';
+  const lastWeekLabel = s.lastWeekStart && s.lastWeekEnd ? (s.lastWeekStart + '〜' + s.lastWeekEnd) : '-';
+  const monthLabel = opts.currentYm || '-';
+  const yearLabel = CONFIG.FISCAL_YEAR_START + '〜' + CONFIG.FISCAL_YEAR_END;
+
+  html += '<h2>週次・累計実績</h2>';
+  html += '<div class="table-scroll"><table><tr><th>期間</th><th>' + (opts.unit || '件数') + '</th></tr>';
+  html += '<tr class="recentWeekRow"><td>今週実績（' + thisWeekLabel + '）</td><td class="num">' + opts.thisWeekVal + '</td></tr>';
+  html += '<tr class="lastWeekRow"><td>先週実績（' + lastWeekLabel + '）</td><td class="num">' + opts.lastWeekVal + '</td></tr>';
+  html += '<tr><td>月間累計実績（' + monthLabel + '）</td><td class="num">' + opts.monthVal + '</td></tr>';
+  html += '<tr><td>年間累計実績（' + yearLabel + '）</td><td class="num">' + opts.yearVal + '</td></tr>';
+  html += '</table></div>';
+
+  return html;
+}
+
 function renderSitePage(name, s) {
   const monthKeys = Object.keys(s.monthlyByCategory).sort();
   const ninkuMonthlyActual = buildNinkuMonthlyActual(s);
@@ -520,14 +684,25 @@ function renderSitePage(name, s) {
     ? generateMonthRange(CONFIG.FISCAL_YEAR_START, CONFIG.FISCAL_YEAR_END)
     : undefined;
 
+  // 月間累計・年間累計（第1期）は、データの最終日ではなく閲覧時点の実際の日付を基準に算出する
+  const currentYm = todayStr().slice(0, 7);
+  const fiscalYearMonthKeys = generateMonthRange(CONFIG.FISCAL_YEAR_START, CONFIG.FISCAL_YEAR_END);
+  const yearVolTotals = sumCategoriesOverMonths(s.monthlyByCategory, fiscalYearMonthKeys);
+  const yearHoursTotals = sumCategoriesOverMonths(s.monthlyHoursByCategory, fiscalYearMonthKeys);
+
   let html = '<h2>' + name + '：現場実績</h2>';
   html += '<div class="note">データ最終更新日：' + (s.latestDate || '-') + '</div>';
 
   // --- 生産量（案2：3ブロック構成の1つ目） ---
   html += renderMetricBlock(name, s, {
     title: '生産量（㎥）',
-    weeklyFn: cat => s.recentWeekByCategory[cat] || 0,
-    cumulativeFn: cat => s.cumulativeByCategory[cat] || 0,
+    thisWeekStart: s.thisWeekStart, thisWeekEnd: s.thisWeekEnd,
+    lastWeekStart: s.lastWeekStart, lastWeekEnd: s.lastWeekEnd,
+    currentYm: currentYm,
+    thisWeekFn: cat => s.thisWeekByCategory[cat] || 0,
+    lastWeekFn: cat => s.lastWeekByCategory[cat] || 0,
+    monthCumulativeFn: cat => (s.monthlyByCategory[currentYm] && s.monthlyByCategory[currentYm][cat]) || 0,
+    yearCumulativeFn: cat => yearVolTotals[cat] || 0,
     monthlyActualByYm: s.monthlyByCategory,
     targetFn: getMonthlyTarget,
     round: v => v,
@@ -539,8 +714,13 @@ function renderSitePage(name, s) {
   // --- 人工（＝労働時間 ÷ 8。業務日報集計表_20260312.xlsxの計算式を踏襲） ---
   html += renderMetricBlock(name, s, {
     title: '人工',
-    weeklyFn: cat => round1(ninkuFromHours(s.recentWeekHoursByCategory[cat] || 0)),
-    cumulativeFn: cat => round1(ninkuFromHours(s.hoursByCategory[cat] || 0)),
+    thisWeekStart: s.thisWeekStart, thisWeekEnd: s.thisWeekEnd,
+    lastWeekStart: s.lastWeekStart, lastWeekEnd: s.lastWeekEnd,
+    currentYm: currentYm,
+    thisWeekFn: cat => round1(ninkuFromHours(s.thisWeekHoursByCategory[cat] || 0)),
+    lastWeekFn: cat => round1(ninkuFromHours(s.lastWeekHoursByCategory[cat] || 0)),
+    monthCumulativeFn: cat => round1(ninkuFromHours((s.monthlyHoursByCategory[currentYm] && s.monthlyHoursByCategory[currentYm][cat]) || 0)),
+    yearCumulativeFn: cat => round1(ninkuFromHours(yearHoursTotals[cat] || 0)),
     monthlyActualByYm: ninkuMonthlyActual,
     targetFn: getMonthlyTargetNinku,
     round: round1,
@@ -552,20 +732,45 @@ function renderSitePage(name, s) {
   // --- 生産性（＝生産量 ÷ 人工。人工が0の期間は「-」表示） ---
   html += renderMetricBlock(name, s, {
     title: '生産性（㎥／人工）',
-    weeklyFn: cat => {
-      const vol = s.recentWeekByCategory[cat] || 0;
-      const ninku = ninkuFromHours(s.recentWeekHoursByCategory[cat] || 0);
+    thisWeekStart: s.thisWeekStart, thisWeekEnd: s.thisWeekEnd,
+    lastWeekStart: s.lastWeekStart, lastWeekEnd: s.lastWeekEnd,
+    currentYm: currentYm,
+    thisWeekFn: cat => {
+      const vol = s.thisWeekByCategory[cat] || 0;
+      const ninku = ninkuFromHours(s.thisWeekHoursByCategory[cat] || 0);
       return ninku > 0 ? round2(vol / ninku) : null;
     },
-    cumulativeFn: cat => {
-      const vol = s.cumulativeByCategory[cat] || 0;
-      const ninku = ninkuFromHours(s.hoursByCategory[cat] || 0);
+    lastWeekFn: cat => {
+      const vol = s.lastWeekByCategory[cat] || 0;
+      const ninku = ninkuFromHours(s.lastWeekHoursByCategory[cat] || 0);
+      return ninku > 0 ? round2(vol / ninku) : null;
+    },
+    monthCumulativeFn: cat => {
+      const vol = (s.monthlyByCategory[currentYm] && s.monthlyByCategory[currentYm][cat]) || 0;
+      const ninku = ninkuFromHours((s.monthlyHoursByCategory[currentYm] && s.monthlyHoursByCategory[currentYm][cat]) || 0);
+      return ninku > 0 ? round2(vol / ninku) : null;
+    },
+    yearCumulativeFn: cat => {
+      const vol = yearVolTotals[cat] || 0;
+      const ninku = ninkuFromHours(yearHoursTotals[cat] || 0);
       return ninku > 0 ? round2(vol / ninku) : null;
     },
     monthlyActualByYm: productivityMonthlyActual,
     targetFn: getMonthlyTargetProductivity,
     round: round2,
     monthKeysOverride: monthKeysOverride,
+  });
+
+  html += '<div class="metricArrow">↓</div>';
+
+  // --- 運搬台数（新機能。区分別の内訳は持たない単一の件数） ---
+  html += renderSingleValueBlock('運搬台数', s, {
+    unit: '台',
+    currentYm: currentYm,
+    thisWeekVal: s.thisWeekVehicleCount || 0,
+    lastWeekVal: s.lastWeekVehicleCount || 0,
+    monthVal: (s.monthlyVehicleCount[currentYm] || 0),
+    yearVal: sumOverMonths(s.monthlyVehicleCount, fiscalYearMonthKeys),
   });
 
   // --- 参考：進捗集計には含まない区分（切り捨て伐倒／その他作業） ---
